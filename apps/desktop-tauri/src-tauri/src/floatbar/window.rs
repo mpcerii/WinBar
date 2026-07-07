@@ -78,27 +78,36 @@ pub fn show(
         .build()
         .map_err(|e| e.to_string())?;
 
-    // Restore prior geometry if we have one. Otherwise, taskbar style opens
-    // near the bottom while the original floating style keeps its top-center
-    // placement.
+    // Restore prior geometry if we have one. Otherwise, taskbar style docks
+    // flush against the real Windows taskbar (biased to the tray region),
+    // while the original floating style keeps its top-center placement.
     if let Some(g) = geometry_store::load_entry(FLOATBAR_LABEL) {
         let _ = win.set_position(LogicalPosition::new(g.x as f64, g.y as f64));
         if let (Some(w), Some(h)) = (g.width, g.height) {
             let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
+        }
+    } else if style == "taskbar" {
+        #[cfg(windows)]
+        {
+            let _ = dock_to_taskbar(&win, w, h);
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(Some(monitor)) = win.primary_monitor() {
+                let scale = win.scale_factor().unwrap_or(1.0);
+                let mon_y = monitor.position().y as f64 / scale;
+                let mon_h = monitor.size().height as f64 / scale;
+                let _ = win
+                    .set_position(LogicalPosition::new(mon_y + mon_h - h - 8.0, mon_y + mon_h - h - 8.0));
+            }
         }
     } else if let Ok(Some(monitor)) = win.primary_monitor() {
         let scale = win.scale_factor().unwrap_or(1.0);
         let mon_x = monitor.position().x as f64 / scale;
         let mon_y = monitor.position().y as f64 / scale;
         let mon_w = monitor.size().width as f64 / scale;
-        let mon_h = monitor.size().height as f64 / scale;
         let x = mon_x + (mon_w - w) / 2.0;
-        let y = if style == "taskbar" {
-            mon_y + mon_h - h - 8.0
-        } else {
-            mon_y + 8.0
-        };
-        let _ = win.set_position(LogicalPosition::new(x.max(mon_x), y.max(mon_y)));
+        let _ = win.set_position(LogicalPosition::new(x.max(mon_x), mon_y + 8.0));
     }
 
     apply_no_activate(&win);
@@ -298,6 +307,122 @@ unsafe fn set_extended_style(hwnd: isize, ex_style: isize) {
     }
 }
 
+/// Compute the on-screen rectangle (logical pixels, primary-monitor scale) of
+/// the Windows taskbar, with a preference for the notification ("tray") region
+/// when it can be resolved. Returns `None` if the shell windows are not found,
+/// so callers can fall back to simple monitor-edge placement.
+#[cfg(windows)]
+pub fn taskbar_rect() -> Option<(f64, f64, f64, f64)> {
+    unsafe {
+        let tray = FindWindowW(
+            utf16("Shell_TrayWnd\0").as_ptr(),
+            std::ptr::null(),
+        );
+        if tray.is_null() {
+            return None;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(tray, &mut rect) == 0 {
+            return None;
+        }
+        // Prefer the notification area (the clock / ^ region) when present.
+        let notify = FindWindowExW(
+            tray,
+            std::ptr::null_mut(),
+            utf16("TrayNotifyWnd\0").as_ptr(),
+            std::ptr::null(),
+        );
+        if !notify.is_null() {
+            let mut nrect: RECT = std::mem::zeroed();
+            if GetWindowRect(notify, &mut nrect) != 0 {
+                return Some((
+                    nrect.left as f64,
+                    nrect.top as f64,
+                    (nrect.right - nrect.left) as f64,
+                    (nrect.bottom - nrect.top) as f64,
+                ));
+            }
+        }
+        Some((
+            rect.left as f64,
+            rect.top as f64,
+            (rect.right - rect.left) as f64,
+            (rect.bottom - rect.top) as f64,
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Position the floating bar flush against the taskbar edge, biased toward the
+/// notification/tray region so it visually reads as a taskbar widget next to
+/// the `^` overflow area. Supports bottom, top, left, and right taskbar
+/// placement. Falls back to centered monitor-edge placement when the shell
+/// geometry cannot be resolved.
+#[cfg(windows)]
+pub fn dock_to_taskbar(
+    win: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let (w, h) = (width * scale, height * scale);
+    let primary = win.primary_monitor().ok().flatten();
+    let (mon_left, mon_top, mon_w, mon_h) = primary
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (
+                p.x as f64 * scale,
+                p.y as f64 * scale,
+                s.width as f64 * scale,
+                s.height as f64 * scale,
+            )
+        })
+        .unwrap_or((0.0, 0.0, 1920.0 * scale, 1080.0 * scale));
+
+    let (x, y) = if let Some((tl, tt, tw, th)) = taskbar_rect() {
+        let tb_left = tl * scale;
+        let tb_top = tt * scale;
+        let tb_w = tw * scale;
+        let tb_h = th * scale;
+        // Taskbar on the bottom
+        if tb_top > mon_top + mon_h * 0.5 {
+            (mon_left + mon_w - w - 8.0, tb_top - h - 4.0)
+        }
+        // Taskbar on the top
+        else if tb_top < mon_top + mon_h * 0.5 && tb_top <= mon_top + 4.0 {
+            (mon_left + mon_w - w - 8.0, tb_top + tb_h + 4.0)
+        }
+        // Taskbar on the left
+        else if tb_left < mon_left + mon_w * 0.5 {
+            (tb_left + tb_w + 4.0, mon_top + mon_h - h - 8.0)
+        }
+        // Taskbar on the right
+        else {
+            (tb_left - w - 4.0, mon_top + mon_h - h - 8.0)
+        }
+    } else {
+        // Fallback: bottom-center over the monitor.
+        (mon_left + (mon_w - w) / 2.0, mon_top + mon_h - h - 8.0)
+    };
+
+    win.set_position(LogicalPosition::new(x, y))
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -313,6 +438,14 @@ unsafe extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
+    fn FindWindowExW(
+        hwnd_parent: *mut std::ffi::c_void,
+        hwnd_child_after: *mut std::ffi::c_void,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut RECT) -> i32;
 }
 
 #[cfg(test)]
